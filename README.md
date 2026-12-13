@@ -8,17 +8,28 @@ Designed with a production-minded **Medallion Architecture (Bronze → Silver �
 
 ---
 
-## Business Problem & Objectives
+## Business Problem, Background & Objectives
 
-Market analysts and liquidity risk teams need sub-minute visibility into intraday price movement, sector trading concentration, and bid-ask spread behavior. Traditional batch pipelines introduce latency that hides intraday volatility and liquidity stress.
+In electronic equity markets, intraday liquidity, sector rotation, and bid-ask spreads shift within seconds. Batch-oriented analytics (hourly or end-of-day refreshes) leave market analysts, execution desks, and risk managers blind to intraday slippage and spread widening, while unvalidated streaming feeds risk silent KPI corruption and cloud compute throttling.
 
-**Project Goals:**
-1. **Real-Time Ingestion & Quality Gating:** Stream stock tick events via Fabric Eventstream into Eventhouse (`Bronze`) and automatically cleanse, standardize, and enrich records into `Silver` using a KQL Update Policy.
-2. **Accurate Financial Microstructure KPIs:** Compute VWAP, chronological price return, intraday volatility range, sector volume share, bid-ask spread (in basis points), and spread anomaly Z-scores in `Gold`.
-3. **Low-Latency & Cost-Governed Serving:** Pre-aggregate latest-price and 1-minute OHLCV Materialized Views to power live dashboards while minimizing Microsoft Fabric Capacity Unit (CU) throttling.
-4. **End-to-End QA & Reproducibility:** Back every KQL business rule with formal requirements, a KPI/Data Dictionary, an audit report, and automated regression tests.
+**Project Objectives:**
+1. **Sub-Minute Streaming Pipeline:** Ingest stock ticks via Fabric Eventstream into Eventhouse (`Bronze`) and automatically cleanse, standardize, and enrich records into `Silver` using a transactional KQL Update Policy.
+2. **Institutional Microstructure KPIs:** Standardize VWAP, chronological return, intraday volatility range, sector share (strictly summing to `100%`), basis-point spreads, notional bid depth, and out-of-window Z-score spread anomaly detection in `Gold`.
+3. **Capacity-Governed Serving:** Pre-aggregate latest-price, deduplicated, and 1-minute OHLCV Materialized Views to power live dashboards while mitigating Microsoft Fabric Capacity Unit (CU) throttling.
+4. **End-to-End QA & Offline Reproducibility:** Back every KQL rule with a formal BRD, KPI/Data Dictionary, QA Audit Report, and automated Python CI regression tests.
 
-> **Data Source Transparency:** This implementation uses **Microsoft Fabric Eventstream's built-in Real-Time Stock Market sample feed** (simulated tickers: `NSFT` — Software Services, `BMZM` — Retailing, `HOOJ` — Media & Entertainment). All pipeline architecture, KQL transformations, and financial KPIs are designed to transfer directly to live exchange feeds (e.g., IEX Cloud, Polygon.io, Alpaca, or Kafka market data streams).
+### Key Business Questions Answered
+
+| Business Question | Core KPI(s) | KQL Query / View | Decision Enabled |
+| :--- | :--- | :--- | :--- |
+| What is the latest price, spread, and activity per ticker? | `last_sale_price`, `spread_bps`, `cumulative_volume` | `Q1` / `LatestStockPrice_MV` | Live desk situational awareness |
+| Where is intraday trading liquidity concentrated by sector? | `pct_share`, `total_shares_traded`, `total_notional_usd` | `Q2`, `Q3` | Sector concentration & hedging review |
+| Which stocks gained/lost value chronologically vs. simply swung widely? | `pct_return` vs. `intraday_range_pct` | `Q4` | Distinguish directional trend from volatility |
+| How do unit price and share liquidity diverge across tickers? | `vwap`, `avg_price`, `total_notional_usd` | `Q2`, `Q7` | Dollar-weighted execution benchmarking |
+| How are buyer demand and quote pricing evolving minute by minute? | `avg_bid_price`, `total_bid_size`, `notional_bid_usd` | `Q5`, `Q6` / `StockMetrics_1m_MV` | Track real order-book demand safely |
+| Which tickers are experiencing abnormal spread widening (liquidity stress)? | `spread_zscore` (out-of-window), `avg_spread_bps` | `Q8` / Alert Query | Switch market orders to limit orders early |
+
+> **Data Source & Scope Transparency:** This project uses **Microsoft Fabric Eventstream's built-in Real-Time Stock Market sample feed** (3 simulated tickers: `NSFT` — Software Services, `BMZM` — Retailing, `HOOJ` — Media & Entertainment) plus a 21-row synthetic JSONL dataset for local QA testing. Stakeholder personas and alert thresholds are modeled on standard equity analytics workflows rather than a specific live client SLA. All pipeline architecture, KQL transformations, and KPIs transfer directly to live Level-1 exchange feeds (e.g., Polygon.io, Alpaca, IEX Cloud, or Kafka).
 
 ---
 
@@ -67,20 +78,34 @@ flowchart LR
 
 ---
 
-## Key Analytical Insights & QA Improvements
+## Observed Findings, Recommendations & Supported Impact
 
-- **Liquidity Concentration:** `NSFT` (Software Services) dominated intraday trading share at **~77.9%** of activity, followed by `BMZM` (Retailing, **~14.9%**) and `HOOJ` (Media & Entertainment, **~7.2%**).
-- **Price vs. Liquidity Divergence:** `BMZM` traded at the highest average share price (~$2,288), while `NSFT` commanded the highest share liquidity at a lower unit price (~$348) — demonstrating why **VWAP** and **Notional Trade Value** (`price × shares`) are essential alongside raw share counts.
-- **Rigorous QA & Audit Remediation:** A full Senior BA / Data Analyst / QA audit uncovered and resolved **12 defects** across KQL logic, statistical anomaly detection, Python validation edge cases, and BI visual aggregations. Full details are documented in [`docs/qa-audit-report.md`](docs/qa-audit-report.md).
+To keep the business case rigorous and transparent, **actual observed findings** are separated from **proposed recommendations and supported expected impact** (no unverified financial ROI percentages are fabricated):
 
-### Actionable Business Decision Playbook
+### Actual Observed Findings
+- **Sector Liquidity Concentration (Fabric Run):** `NSFT` (Software Services) accounted for **~77.9%** of trading activity, followed by `BMZM` (Retailing, **~14.9%**) and `HOOJ` (Media & Entertainment, **~7.2%**).
+- **Price vs. Volume Divergence (Fabric Run):** `BMZM` traded at the highest unit price (`~$2,288` avg), while `NSFT` dominated share volume at a much lower unit price (`~$348` avg) — demonstrating why **VWAP** and **Notional Trade Value** (`price × shares`) are required to avoid volume-only distortion.
+- **Storage Compression & Compute Bottleneck (Fabric Run):** Eventhouse achieved **~16.7× columnar compression** (`425.4 MB` → `25.5 MB`), but unbounded raw-table dashboard polling triggered a **Capacity Exceeded / Query Throttling** alert on the Fabric Trial capacity.
+- **Automated Quality & Anomaly Verification (Local QA Suite):** On the 21-tick validation sample, the Silver gate blocked 100% of injected defects (4 malformed ticks + 1 duplicate), and out-of-window `Q8` Z-score detection flagged the injected `NSFT` `\$2.50` spread widening (`Z = 28.86` vs. `\$0.36` baseline mean).
 
-| Observed Signal / KPI | Threshold / Trigger | Recommended Business Action |
+### Data-Driven Business Recommendations & Supported Expected Impact
+
+| Signal / Observed Finding | Recommended Business Action | Supported Expected Impact |
 | :--- | :--- | :--- |
-| **Spread Widening Anomaly (`Q8`)** | `spread_zscore >= 2.5` or `avg_spread_bps > 50` | Pause market-order execution for the affected ticker; switch to limit orders and alert liquidity risk desk |
-| **Sector Concentration (`Q3`)** | Single sector share `> 70%` of traded shares | Review intraday portfolio exposure and rebalance sector hedging limits |
-| **VWAP Divergence (`Q2`/`Q7`)** | Spot `last_sale_price` deviates significantly from `VWAP` | Benchmark execution quality against VWAP to minimize slippage on institutional blocks |
-| **Fabric CU Throttling** | Eventhouse capacity alert / P95 latency spike | Route dashboard tiles exclusively through `LatestStockPrice_MV` and `StockMetrics_1m_MV` with `_lookback = 1h` |
+| **Spread Widening (`Q8`: `Z >= 2.5` or `> 50 bps`)** | Alert risk/execution desk via Data Activator; pause market orders and route via limit orders | Reduces execution slippage risk during sudden liquidity dry-ups (mechanism verified on sample anomaly) |
+| **Price-Volume Divergence (`NSFT` vs. `BMZM`)** | Report **VWAP** and **Notional Trade Value** alongside share counts on executive views | Prevents capital allocation and hedging decisions from being skewed by low unit-price, high-share-count tickers |
+| **Sector Concentration (`> 70%` in one sector)** | Flag concentration threshold for intraday portfolio risk & sector hedging review | Improves visibility into single-sector liquidity dependence |
+| **Fabric CU Throttling on Raw Scans** | Bind dashboards exclusively to `LatestStockPrice_MV` & `StockMetrics_1m_MV` with `_lookback = 1h` | Eliminates repeated raw-table scans on auto-refresh cycles, stabilizing live dashboard latency on lower Fabric SKUs |
+
+---
+
+## Limitations & Future Improvement Opportunities
+
+- **Limitations:** Uses Microsoft Fabric's simulated 3-ticker Level-1 stream (no Level-2 order-book depth); legacy prototype screenshots in `assets/dashboards/` predate the KQL refactor and await re-capture in a live Fabric workspace.
+- **Next Steps:**
+  1. Connect Eventstream to a live multi-ticker market feed (e.g., Polygon.io, Alpaca, or IEX Cloud) for real equity coverage and rolling beta/correlation analytics.
+  2. Re-publish and re-capture the Power BI report bound to `StockMetrics_1m_MV` and `LatestStockPrice_MV` (adding the PBIP/DAX model to the repository).
+  3. Wire `04_materialized_views_and_alerts.kql` to **Fabric Data Activator (Reflex)** for automated Teams/email spread-stress notifications.
 
 ---
 
