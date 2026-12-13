@@ -1,5 +1,7 @@
 # Real-Time Stock Market Analytics — Microsoft Fabric (Medallion Architecture)
 
+[![QA Validation Suite](https://github.com/SatyaxLac/Real-Time-Stock-Analytics/actions/workflows/qa.yml/badge.svg)](https://github.com/SatyaxLac/Real-Time-Stock-Analytics/actions/workflows/qa.yml)
+
 An end-to-end **Real-Time Intelligence (RTI)** and **Business Analytics** solution built on **Microsoft Fabric** using **Eventstream**, **Eventhouse (KQL Database)**, **KQL Update Policies & Materialized Views**, and **Power BI / Real-Time Dashboards**.
 
 Designed with a production-minded **Medallion Architecture (Bronze → Silver → Gold)**, formal Business Analyst documentation, FinOps capacity optimization, and a zero-dependency local Python QA test suite so every transformation and KPI can be reproduced and verified offline.
@@ -45,6 +47,8 @@ flowchart LR
 
 ## Dashboard & Platform Showcase
 
+> **Note on Visuals:** The screenshots below were captured from the initial Microsoft Fabric workspace prototype. Following the formal QA audit (see [`docs/qa-audit-report.md`](docs/qa-audit-report.md)), all underlying KQL transformations and dashboard queries (`SUM(bidPrice)` → `AVG(bid_price)` & `notional_bid_usd`, Unix epoch → UTC `datetime`, `pct_share`, chronological `pct_return`, and full time-series trends) have been refactored and verified in [`kql/`](kql/) and [`validation/`](validation/).
+
 ### Power BI Real-Time Stock Analytics Dashboard
 ![Power BI Real-Time Stock Analytics Dashboard](assets/dashboards/powerbi_realtime_dashboard.png)
 
@@ -67,7 +71,16 @@ flowchart LR
 
 - **Liquidity Concentration:** `NSFT` (Software Services) dominated intraday trading share at **~77.9%** of activity, followed by `BMZM` (Retailing, **~14.9%**) and `HOOJ` (Media & Entertainment, **~7.2%**).
 - **Price vs. Liquidity Divergence:** `BMZM` traded at the highest average share price (~$2,288), while `NSFT` commanded the highest share liquidity at a lower unit price (~$348) — demonstrating why **VWAP** and **Notional Trade Value** (`price × shares`) are essential alongside raw share counts.
-- **Rigorous QA & Audit Remediation:** A full Senior BA / Data Analyst / QA audit uncovered and resolved **7 critical-to-medium defects** from the initial prototype (including a `total_volume / total_volume` sector-share bug, a non-directional `min/max` price gain formula, a truncated `top 5` time-series query, missing Silver cleansing logic, and an invalid `SUM(bidPrice)` visual aggregation). Full details are documented in [`docs/qa-audit-report.md`](docs/qa-audit-report.md).
+- **Rigorous QA & Audit Remediation:** A full Senior BA / Data Analyst / QA audit uncovered and resolved **12 defects** across KQL logic, statistical anomaly detection, Python validation edge cases, and BI visual aggregations. Full details are documented in [`docs/qa-audit-report.md`](docs/qa-audit-report.md).
+
+### Actionable Business Decision Playbook
+
+| Observed Signal / KPI | Threshold / Trigger | Recommended Business Action |
+| :--- | :--- | :--- |
+| **Spread Widening Anomaly (`Q8`)** | `spread_zscore >= 2.5` or `avg_spread_bps > 50` | Pause market-order execution for the affected ticker; switch to limit orders and alert liquidity risk desk |
+| **Sector Concentration (`Q3`)** | Single sector share `> 70%` of traded shares | Review intraday portfolio exposure and rebalance sector hedging limits |
+| **VWAP Divergence (`Q2`/`Q7`)** | Spot `last_sale_price` deviates significantly from `VWAP` | Benchmark execution quality against VWAP to minimize slippage on institutional blocks |
+| **Fabric CU Throttling** | Eventhouse capacity alert / P95 latency spike | Route dashboard tiles exclusively through `LatestStockPrice_MV` and `StockMetrics_1m_MV` with `_lookback = 1h` |
 
 ---
 
@@ -93,7 +106,7 @@ Real-Time-Stock-Analytics/
 │   ├── validate_pipeline.py                 # Zero-dependency Python Medallion simulator & KQL static QA
 │   └── test_analytics_qa.py                 # Automated unittest regression suite
 └── assets/
-    └── dashboards/                          # Power BI & Fabric Eventhouse dashboard exports (PNG & PDF)
+    └── dashboards/                          # Power BI & Fabric Eventhouse dashboard screenshots (PNG)
 ```
 
 ---

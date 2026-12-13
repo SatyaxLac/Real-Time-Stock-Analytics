@@ -37,7 +37,7 @@ Stocks_Silver
     tick_count         = count(),
     distinct_symbols   = dcount(symbol),
     avg_price          = round(avg(last_sale_price), 2),
-    vwap               = round(sum(notional_trade_value) / todouble(sum(last_sale_size)), 2),
+    vwap               = iff(sum(last_sale_size) > 0, round(sum(notional_trade_value) / todouble(sum(last_sale_size)), 2), real(null)),
     total_shares_traded = sum(last_sale_size),
     total_notional_usd = round(sum(notional_trade_value), 2),
     avg_spread_bps     = round(avg(spread_bps), 2),
@@ -126,7 +126,7 @@ Stocks_Silver
 | where event_time >= ago(_lookback)
 | summarize
     avg_price           = round(avg(last_sale_price), 2),
-    vwap                = round(sum(notional_trade_value) / todouble(sum(last_sale_size)), 2),
+    vwap                = iff(sum(last_sale_size) > 0, round(sum(notional_trade_value) / todouble(sum(last_sale_size)), 2), real(null)),
     total_shares_traded = sum(last_sale_size),
     total_notional_usd  = round(sum(notional_trade_value), 2),
     avg_spread_bps      = round(avg(spread_bps), 2)
@@ -134,20 +134,27 @@ Stocks_Silver
 | top 15 by total_shares_traded desc;
 
 // -----------------------------------------------------------------------------
-// Q8. Real-Time Spread & Volatility Anomaly Detection (Z-Score)
+// Q8. Real-Time Spread & Volatility Anomaly Detection (Out-of-Window Z-Score)
 // Business Question: Are any symbols experiencing abnormal bid-ask spread widening?
+// Statistical Note: Baseline excludes the active 5m evaluation window to prevent
+//                   spike self-contamination, and requires >= 5 baseline ticks.
 // -----------------------------------------------------------------------------
 let _lookback = 1h;
+let _eval_window = 5m;
 let baseline = Stocks_Silver
-| where event_time >= ago(_lookback)
+| where event_time between (ago(_lookback) .. ago(_eval_window))
+| where isnotnull(bid_ask_spread)
 | summarize
-    mean_spread = avg(bid_ask_spread),
-    std_spread  = stdev(bid_ask_spread)
-    by symbol;
+    baseline_ticks = count(),
+    mean_spread    = avg(bid_ask_spread),
+    std_spread     = stdev(bid_ask_spread)
+    by symbol
+| where baseline_ticks >= 5 and isfinite(std_spread) and std_spread > 0;
 Stocks_Silver
-| where event_time >= ago(5m)
+| where event_time > ago(_eval_window)
+| where isnotnull(bid_ask_spread)
 | join kind=inner baseline on symbol
-| extend spread_zscore = iff(std_spread > 0, round((bid_ask_spread - mean_spread) / std_spread, 2), 0.0)
+| extend spread_zscore = round((bid_ask_spread - mean_spread) / std_spread, 2)
 | where spread_zscore >= 2.5
-| project event_time, symbol, sector, last_sale_price, bid_price, ask_price, bid_ask_spread, spread_zscore
+| project event_time, symbol, sector, last_sale_price, bid_price, ask_price, bid_ask_spread, mean_spread, std_spread, spread_zscore
 | sort by spread_zscore desc;

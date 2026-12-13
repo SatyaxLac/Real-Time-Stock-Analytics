@@ -5,7 +5,16 @@
 //          to minimize Fabric Capacity Unit (CU) throttling on live dashboards.
 // =============================================================================
 
-// 1. Materialized View: Latest tick per symbol (instant O(1) lookup for KPI cards)
+// 1. Materialized View: Cross-batch deduplication of Silver stock ticks
+.create-or-alter materialized-view with (
+    backfill = true,
+    docstring = "Deduplicates Stocks_Silver across ingestion micro-batches by (symbol, event_time, last_sale_time)."
+) Stocks_Silver_Dedup_MV on table Stocks_Silver {
+    Stocks_Silver
+    | summarize arg_max(ingestion_time_utc, *) by symbol, event_time, last_sale_time
+}
+
+// 2. Materialized View: Latest tick per symbol (instant O(1) lookup for KPI cards)
 .create-or-alter materialized-view with (
     backfill = true,
     docstring = "Maintains the latest cleansed market tick per stock symbol."

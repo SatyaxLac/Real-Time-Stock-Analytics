@@ -15,7 +15,12 @@
 | **QA-04** | **High** | Silver KQL | `SilverLayer.kql` only contained exploratory checks (`count`, `getschema`) with no cleansing/transformation | **Fixed & Tested** |
 | **QA-05** | **High** | BI / Analytics | Power BI visual summed `bidPrice` (`SUM(bidPrice)` up to 80K) and plotted raw Unix epoch timestamps | **Fixed & Documented** |
 | **QA-06** | **Medium** | Gold KQL | Duplicate queries (3x sector avg price, 2x top 10 volume) and inconsistent type casting | **Fixed** |
-| **QA-07** | **Medium** | Portfolio / Repo | Double file extension (`Rt StockAnalysis.pdf.pdf`), unembedded screenshots, generic AI phrasing in README, no reproducibility | **Fixed** |
+| **QA-07** | **Medium** | Portfolio / Repo | Double file extension (`Rt StockAnalysis.pdf.pdf`), redundant PDF export, unembedded screenshots, generic AI phrasing in README, no reproducibility | **Fixed** |
+| **QA-08** | **High** | Bronze KQL | Unaliased `bin(ingestion_time(), 15m)` sorted by invalid column `ingestion_time_`, plus double-counted `ValidRowPct` formula | **Fixed & Tested** |
+| **QA-09** | **Medium** | Silver KQL | Missing null/non-positive guard on `lastSaleTime`, missing `> 0` / `isfinite()` checks on `bid_price`/`ask_price`, and no cross-batch deduplication view | **Fixed & Tested** |
+| **QA-10** | **Medium** | Gold KQL | VWAP calculation lacked `sum(last_sale_size) > 0` zero-division guard | **Fixed & Tested** |
+| **QA-11** | **High** | Statistics / KQL | `Q8` Z-score baseline overlapped the active 5-minute evaluation window (spike self-contamination) and lacked a minimum sample size (`>= 5`) | **Fixed & Tested** |
+| **QA-12** | **Medium** | Python QA | `avg_bid_price` divided by total bucket length instead of non-null bid count; sample data lacked duplicate & spread-anomaly test cases | **Fixed & Tested** |
 
 ---
 

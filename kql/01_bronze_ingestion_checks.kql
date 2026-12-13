@@ -29,8 +29,8 @@ Stocks_Table
     AvgLatencySec = round(avg(latency_seconds), 2),
     P95LatencySec = round(percentile(latency_seconds, 95), 2),
     MaxLatencySec = max(latency_seconds)
-    by bin(ingestion_time(), 15m)
-| sort by ingestion_time_ desc;
+    by IngestionWindow = bin(ingestion_time(), 15m)
+| sort by IngestionWindow desc;
 
 // 5. Bronze Data Quality Profile (nulls, non-finite prices, inverted quotes)
 Stocks_Table
@@ -38,15 +38,27 @@ Stocks_Table
     price_num = todouble(lastSalePrice),
     bid_num   = todouble(bidPrice),
     ask_num   = todouble(askPrice),
-    vol_num   = tolong(volume)
+    vol_num   = tolong(volume),
+    size_num  = tolong(lastSaleSize),
+    event_ts  = todatetime(current_time)
 | summarize
     TotalRows          = count(),
     MissingSymbol      = countif(isempty(tostring(symbol))),
     InvalidPrice       = countif(isnull(price_num) or not(isfinite(price_num)) or price_num <= 0),
     InvalidVolume      = countif(isnull(vol_num) or vol_num < 0),
     InvertedQuotes     = countif(isnotnull(bid_num) and isnotnull(ask_num) and ask_num < bid_num),
-    NullEventTimestamp = countif(isnull(todatetime(current_time)))
-| extend ValidRowPct = round(100.0 * (TotalRows - MissingSymbol - InvalidPrice - InvalidVolume) / todouble(TotalRows), 2);
+    NullEventTimestamp = countif(isnull(event_ts)),
+    ValidRows          = countif(
+                             isnotempty(tostring(symbol))
+                             and isnotnull(event_ts)
+                             and isfinite(price_num) and price_num > 0
+                             and (isnull(size_num) or size_num >= 0)
+                             and (isnull(vol_num) or vol_num >= 0)
+                             and (isnull(bid_num) or (isfinite(bid_num) and bid_num > 0))
+                             and (isnull(ask_num) or (isfinite(ask_num) and ask_num > 0))
+                             and (isnull(bid_num) or isnull(ask_num) or ask_num >= bid_num)
+                         )
+| extend ValidRowPct = iff(TotalRows > 0, round(100.0 * ValidRows / todouble(TotalRows), 2), 0.0);
 
 // 6. Duplicate event check by (symbol, current_time, lastSaleTime)
 Stocks_Table

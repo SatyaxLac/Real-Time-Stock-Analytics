@@ -1,0 +1,25 @@
+name: QA Validation Suite
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run Medallion Pipeline Validation & KQL Static QA
+        run: python validation/validate_pipeline.py
+
+      - name: Run Automated QA Unit Tests
+        run: python -m unittest discover -s validation -v

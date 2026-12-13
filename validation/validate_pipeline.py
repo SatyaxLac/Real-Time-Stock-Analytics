@@ -16,6 +16,7 @@ import json
 import math
 from pathlib import Path
 import re
+import statistics
 from typing import Any
 
 
@@ -73,9 +74,10 @@ def load_bronze_events(path: Path = SAMPLE_DATA_PATH) -> list[dict[str, Any]]:
 def transform_bronze_to_silver(
     bronze_events: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Mirror kql/02_silver_transformation.kql cleansing and enrichment rules."""
+    """Mirror kql/02_silver_transformation.kql cleansing, enrichment, and deduplication."""
     silver: list[dict[str, Any]] = []
     rejects: dict[str, int] = defaultdict(int)
+    seen_keys: set[tuple[str, str, str | None]] = set()
 
     for row in bronze_events:
         symbol = str(row.get("symbol") or "").strip().upper()
@@ -99,8 +101,14 @@ def transform_bronze_to_silver(
             continue
 
         sale_size = parse_int(row.get("lastSaleSize"))
-        if sale_size is not None and sale_size < 0:
-            rejects["negative_sale_size"] += 1
+        bid_size = parse_int(row.get("bidSize"))
+        ask_size = parse_int(row.get("askSize"))
+        if (
+            (sale_size is not None and sale_size < 0)
+            or (bid_size is not None and bid_size < 0)
+            or (ask_size is not None and ask_size < 0)
+        ):
+            rejects["negative_size"] += 1
             continue
 
         cum_volume = parse_int(row.get("volume"))
@@ -110,9 +118,20 @@ def transform_bronze_to_silver(
 
         bid_price = parse_float(row.get("bidPrice"))
         ask_price = parse_float(row.get("askPrice"))
+        if (bid_price is not None and bid_price <= 0) or (ask_price is not None and ask_price <= 0):
+            rejects["invalid_quote_price"] += 1
+            continue
         if bid_price is not None and ask_price is not None and ask_price < bid_price:
             rejects["inverted_quote"] += 1
             continue
+
+        event_iso = event_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        last_sale_iso = epoch_to_iso(parse_int(row.get("lastSaleTime")))
+        dedup_key = (symbol, event_iso, last_sale_iso)
+        if dedup_key in seen_keys:
+            rejects["duplicate_event"] += 1
+            continue
+        seen_keys.add(dedup_key)
 
         sector_raw = str(row.get("sector") or "").strip().lower()
         sector = SECTOR_MAP.get(sector_raw, sector_raw)
@@ -125,17 +144,17 @@ def transform_bronze_to_silver(
         silver.append(
             {
                 "event_time": event_dt,
-                "event_time_iso": event_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-                "last_sale_time_iso": epoch_to_iso(parse_int(row.get("lastSaleTime"))),
+                "event_time_iso": event_iso,
+                "last_sale_time_iso": last_sale_iso,
                 "symbol": symbol,
                 "sector_raw": sector_raw,
                 "sector": sector,
                 "last_sale_price": price,
                 "last_sale_size": sale_size or 0,
                 "bid_price": bid_price,
-                "bid_size": parse_int(row.get("bidSize")) or 0,
+                "bid_size": bid_size or 0,
                 "ask_price": ask_price,
-                "ask_size": parse_int(row.get("askSize")) or 0,
+                "ask_size": ask_size or 0,
                 "cumulative_volume": cum_volume or 0,
                 "market_percent": parse_float(row.get("marketPercent")),
                 "bid_ask_spread": spread,
@@ -146,6 +165,48 @@ def transform_bronze_to_silver(
         )
 
     return silver, dict(rejects)
+
+
+def detect_spread_anomalies(
+    silver_rows: list[dict[str, Any]],
+    min_baseline_ticks: int = 5,
+    z_threshold: float = 2.5,
+) -> list[dict[str, Any]]:
+    """Mirror kql/03_gold_analytics.kql Q8 out-of-window Z-score spread anomaly detection.
+
+    Uses strictly earlier ticks as the baseline for each symbol's latest tick
+    (preventing spike self-contamination) and sample standard deviation (matching KQL stdev()).
+    """
+    by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in silver_rows:
+        if row["bid_ask_spread"] is not None:
+            by_symbol[row["symbol"]].append(row)
+
+    anomalies: list[dict[str, Any]] = []
+    for symbol, rows in sorted(by_symbol.items()):
+        rows_sorted = sorted(rows, key=lambda r: r["event_time"])
+        if len(rows_sorted) <= min_baseline_ticks:
+            continue
+        baseline_spreads = [r["bid_ask_spread"] for r in rows_sorted[:-1]]
+        latest = rows_sorted[-1]
+        mean_spread = statistics.mean(baseline_spreads)
+        std_spread = statistics.stdev(baseline_spreads)
+        if std_spread <= 0:
+            continue
+        z_score = round((latest["bid_ask_spread"] - mean_spread) / std_spread, 2)
+        if z_score >= z_threshold:
+            anomalies.append(
+                {
+                    "event_time_iso": latest["event_time_iso"],
+                    "symbol": symbol,
+                    "sector": latest["sector"],
+                    "bid_ask_spread": latest["bid_ask_spread"],
+                    "mean_spread": round(mean_spread, 4),
+                    "std_spread": round(std_spread, 4),
+                    "spread_zscore": z_score,
+                }
+            )
+    return sorted(anomalies, key=lambda item: item["spread_zscore"], reverse=True)
 
 
 def compute_gold_metrics(silver_rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -190,36 +251,41 @@ def compute_gold_metrics(silver_rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "close_price": close_price,
                 "pct_return": round(((close_price - open_price) / open_price) * 100.0, 2),
                 "intraday_range_pct": round(((high_price - low_price) / low_price) * 100.0, 2),
-                "vwap": round(total_notional / total_shares, 2) if total_shares > 0 else 0.0,
+                "vwap": round(total_notional / total_shares, 2) if total_shares > 0 else None,
                 "total_shares_traded": total_shares,
                 "total_notional_usd": round(total_notional, 2),
                 "avg_spread_bps": round(sum(spreads_bps) / len(spreads_bps), 2) if spreads_bps else None,
             }
         )
 
-    # Q5: Full 1-minute time series per symbol
+    # Q5 & Q6: Full 1-minute time series per symbol (safely averages non-null bid prices)
     minute_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in silver_rows:
         bucket = r["event_time"].strftime("%Y-%m-%dT%H:%M:00Z")
         minute_buckets[(bucket, r["symbol"])].append(r)
 
-    time_series = [
-        {
-            "time_bucket": bucket,
-            "symbol": symbol,
-            "avg_price": round(sum(x["last_sale_price"] for x in grp) / len(grp), 2),
-            "shares_traded": sum(x["last_sale_size"] for x in grp),
-            "avg_bid_price": round(sum(x["bid_price"] for x in grp if x["bid_price"] is not None) / len(grp), 2),
-            "total_bid_size": sum(x["bid_size"] for x in grp),
-        }
-        for (bucket, symbol), grp in sorted(minute_buckets.items())
-    ]
+    time_series: list[dict[str, Any]] = []
+    for (bucket, symbol), grp in sorted(minute_buckets.items()):
+        valid_bids = [x["bid_price"] for x in grp if x["bid_price"] is not None]
+        time_series.append(
+            {
+                "time_bucket": bucket,
+                "symbol": symbol,
+                "avg_price": round(sum(x["last_sale_price"] for x in grp) / len(grp), 2),
+                "shares_traded": sum(x["last_sale_size"] for x in grp),
+                "avg_bid_price": round(sum(valid_bids) / len(valid_bids), 2) if valid_bids else None,
+                "total_bid_size": sum(x["bid_size"] for x in grp),
+            }
+        )
+
+    anomalies = detect_spread_anomalies(silver_rows)
 
     return {
         "grand_total_shares": grand_total_shares,
         "sector_share": sector_share_rows,
         "symbol_metrics": symbol_metrics,
         "time_series": time_series,
+        "spread_anomalies": anomalies,
     }
 
 
@@ -238,23 +304,29 @@ def run_kql_static_qa(kql_dir: Path = KQL_DIR) -> list[str]:
             issues.append(f"Missing expected KQL script: {fname}")
             continue
         text = fpath.read_text(encoding="utf-8")
-        # Strip single-line comments before checking executable KQL code
         code_only = "\n".join(line for line in text.splitlines() if not line.strip().startswith("//"))
 
         if re.search(r"total_volume\s*/\s*\(?\s*total_volume\s*\)?", code_only, re.IGNORECASE):
             issues.append(f"{fname}: Self-division bug detected (total_volume / total_volume).")
         if re.search(r"sum\s*\(\s*(?:todouble\s*\(\s*)?bid_?price\s*\)?\s*\)", code_only, re.IGNORECASE):
             issues.append(f"{fname}: Invalid aggregation sum(bidPrice) detected.")
-        if fname == "03_gold_analytics.kql":
-            if "arg_min(" not in code_only or "arg_max(" not in code_only:
-                issues.append(f"{fname}: Missing chronological arg_min/arg_max return calculation.")
-            if "toscalar(" not in code_only:
-                issues.append(f"{fname}: Missing toscalar() grand-total denominator for pct_share.")
+        if fname == "01_bronze_ingestion_checks.kql":
+            if "sort by ingestion_time_" in code_only:
+                issues.append(f"{fname}: Unaliased bin(ingestion_time()) sorted by invalid ingestion_time_.")
         if fname == "02_silver_transformation.kql":
             if "unixtime_milliseconds_todatetime" not in code_only:
                 issues.append(f"{fname}: Missing Unix epoch ms to datetime conversion.")
             if "policy update" not in code_only.lower():
                 issues.append(f"{fname}: Missing KQL Update Policy for Bronze->Silver automation.")
+        if fname == "03_gold_analytics.kql":
+            if "arg_min(" not in code_only or "arg_max(" not in code_only:
+                issues.append(f"{fname}: Missing chronological arg_min/arg_max return calculation.")
+            if "toscalar(" not in code_only:
+                issues.append(f"{fname}: Missing toscalar() grand-total denominator for pct_share.")
+            if "iff(sum(last_sale_size) > 0" not in code_only:
+                issues.append(f"{fname}: Missing VWAP zero-division guard.")
+            if "between (ago(_lookback) .. ago(_eval_window))" not in code_only:
+                issues.append(f"{fname}: Q8 Z-score baseline must exclude active evaluation window.")
     return issues
 
 
@@ -267,7 +339,7 @@ def main() -> int:
     print("=== Real-Time Stock Analytics: Medallion Pipeline QA Validation ===")
     print(f"Bronze Records Loaded : {len(bronze)}")
     print(f"Silver Valid Records  : {len(silver)} ({round(100.0 * len(silver) / len(bronze), 2)}%)")
-    print(f"Rejected Records      : {sum(rejects.values())} -> {rejects}")
+    print(f"Rejected/Deduped Rows : {sum(rejects.values())} -> {rejects}")
     print("\n--- Gold KPI: Sector Share of Traded Shares ---")
     for row in gold["sector_share"]:
         print(f"  {row['sector']:<24} | Shares: {row['sector_shares']:>6,} | Share: {row['pct_share']:>6.2f}%")
@@ -282,6 +354,13 @@ def main() -> int:
         )
 
     print(f"\n--- Gold KPI: 1-Minute Time Series Buckets Generated: {len(gold['time_series'])} ---")
+    print(f"--- Gold KPI: Spread Anomalies Detected (Z >= 2.5): {len(gold['spread_anomalies'])} ---")
+    for anom in gold["spread_anomalies"]:
+        print(
+            f"  [ALERT] {anom['event_time_iso']} | {anom['symbol']} ({anom['sector']}) | "
+            f"Spread: ${anom['bid_ask_spread']:.2f} vs Baseline ${anom['mean_spread']:.2f} "
+            f"(std=${anom['std_spread']:.2f}, Z={anom['spread_zscore']:.2f})"
+        )
 
     if kql_issues:
         print("\n[FAIL] KQL Static QA Issues Found:")
