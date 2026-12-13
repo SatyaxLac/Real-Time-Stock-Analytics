@@ -1,0 +1,10 @@
+# Runtime & QA Validation Dependencies
+# -----------------------------------------------------------------------------
+# This project's local validation and QA test suite (validation/) intentionally
+# uses only the Python 3.10+ standard library so any reviewer can run:
+#
+#   python validation/validate_pipeline.py
+#   python -m unittest discover -s validation -v
+#
+# without installing external packages. This file is kept valid for standard
+# `pip install -r requirements.txt` workflows and future optional tooling.

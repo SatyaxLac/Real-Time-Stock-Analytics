@@ -113,8 +113,13 @@ To keep the business case rigorous and transparent, **actual observed findings**
 
 ```text
 Real-Time-Stock-Analytics/
+├── .github/
+│   └── workflows/
+│       └── qa.yml                           # GitHub Actions CI for automated QA tests
 ├── README.md                                # Project overview, visuals, insights & quickstart
 ├── LICENSE                                  # MIT License
+├── requirements.txt                         # Python dependency specification (stdlib-only)
+├── .gitignore                               # Standard Python/OS/IDE exclusions
 ├── docs/
 │   ├── business-requirements.md             # BRD: business problem, stakeholders, FR/NFRs, user stories
 │   ├── kpi-and-data-dictionary.md           # Bronze/Silver/Gold schemas, KPI formulas & analytical guardrails
