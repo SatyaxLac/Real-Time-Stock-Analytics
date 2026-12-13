@@ -1,0 +1,44 @@
+// =============================================================================
+// 04_materialized_views_and_alerts.kql
+// Layer: Gold Serving & FinOps Optimization
+// Purpose: Pre-aggregate real-time metrics using Eventhouse Materialized Views
+//          to minimize Fabric Capacity Unit (CU) throttling on live dashboards.
+// =============================================================================
+
+// 1. Materialized View: Latest tick per symbol (instant O(1) lookup for KPI cards)
+.create-or-alter materialized-view with (
+    backfill = true,
+    docstring = "Maintains the latest cleansed market tick per stock symbol."
+) LatestStockPrice_MV on table Stocks_Silver {
+    Stocks_Silver
+    | summarize arg_max(event_time, *) by symbol
+}
+
+// 2. Materialized View: 1-Minute OHLCV & Microstructure Bars
+// Serves Power BI DirectQuery and Fabric Real-Time Dashboards without scanning raw ticks.
+.create-or-alter materialized-view with (
+    backfill = true,
+    docstring = "1-minute OHLCV and liquidity aggregations per symbol and sector."
+) StockMetrics_1m_MV on table Stocks_Silver {
+    Stocks_Silver
+    | summarize
+        tick_count          = count(),
+        avg_price           = avg(last_sale_price),
+        min_price           = min(last_sale_price),
+        max_price           = max(last_sale_price),
+        total_shares_traded = sum(last_sale_size),
+        total_notional_usd  = sum(notional_trade_value),
+        avg_bid_price       = avg(bid_price),
+        total_bid_size      = sum(bid_size),
+        avg_spread_bps      = avg(spread_bps)
+        by symbol, sector, time_bucket = bin(event_time, 1m)
+}
+
+// 3. Example Alert Query (for Fabric Data Activator / Reflex)
+// Triggers when any symbol's 1-minute average spread exceeds 50 bps or price jumps > 3%.
+StockMetrics_1m_MV
+| where time_bucket >= ago(5m)
+| extend range_pct = iff(min_price > 0, ((max_price - min_price) / min_price) * 100.0, 0.0)
+| where avg_spread_bps > 50.0 or range_pct > 3.0
+| project time_bucket, symbol, sector, avg_price, avg_spread_bps, range_pct
+| sort by time_bucket desc;

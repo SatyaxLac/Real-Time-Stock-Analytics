@@ -1,0 +1,55 @@
+// =============================================================================
+// 01_bronze_ingestion_checks.kql
+// Layer: Bronze (Raw Ingestion Monitoring & Data Quality Profiling)
+// Source Table: Stocks_Table (populated via Microsoft Fabric Eventstream)
+// =============================================================================
+
+// 1. Total raw record count in Bronze table
+Stocks_Table
+| count;
+
+// 2. Inspect raw Bronze table schema
+Stocks_Table
+| getschema;
+
+// 3. Ingestion throughput per hour (monitors Eventstream health and backpressure)
+Stocks_Table
+| summarize
+    IngestionCount = count(),
+    DistinctSymbols = dcount(symbol)
+    by IngestionHour = bin(ingestion_time(), 1h)
+| sort by IngestionHour desc;
+
+// 4. Ingestion latency check (Ingestion time vs. Event timestamp)
+Stocks_Table
+| extend event_time = todatetime(current_time)
+| where isnotnull(event_time)
+| extend latency_seconds = datetime_diff('second', ingestion_time(), event_time)
+| summarize
+    AvgLatencySec = round(avg(latency_seconds), 2),
+    P95LatencySec = round(percentile(latency_seconds, 95), 2),
+    MaxLatencySec = max(latency_seconds)
+    by bin(ingestion_time(), 15m)
+| sort by ingestion_time_ desc;
+
+// 5. Bronze Data Quality Profile (nulls, non-finite prices, inverted quotes)
+Stocks_Table
+| extend
+    price_num = todouble(lastSalePrice),
+    bid_num   = todouble(bidPrice),
+    ask_num   = todouble(askPrice),
+    vol_num   = tolong(volume)
+| summarize
+    TotalRows          = count(),
+    MissingSymbol      = countif(isempty(tostring(symbol))),
+    InvalidPrice       = countif(isnull(price_num) or not(isfinite(price_num)) or price_num <= 0),
+    InvalidVolume      = countif(isnull(vol_num) or vol_num < 0),
+    InvertedQuotes     = countif(isnotnull(bid_num) and isnotnull(ask_num) and ask_num < bid_num),
+    NullEventTimestamp = countif(isnull(todatetime(current_time)))
+| extend ValidRowPct = round(100.0 * (TotalRows - MissingSymbol - InvalidPrice - InvalidVolume) / todouble(TotalRows), 2);
+
+// 6. Duplicate event check by (symbol, current_time, lastSaleTime)
+Stocks_Table
+| summarize EventOccurrences = count() by symbol, current_time, lastSaleTime
+| where EventOccurrences > 1
+| top 20 by EventOccurrences desc;

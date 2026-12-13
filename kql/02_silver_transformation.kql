@@ -1,0 +1,101 @@
+// =============================================================================
+// 02_silver_transformation.kql
+// Layer: Silver (Cleansed, Typed, Standardized & Enriched Real-Time Table)
+// Pattern: KQL Table + Transformation Function + Real-Time Update Policy
+// =============================================================================
+
+// 1. Create the typed Silver table schema
+.create-merge table Stocks_Silver (
+    event_time: datetime,
+    last_sale_time: datetime,
+    ingestion_time_utc: datetime,
+    symbol: string,
+    sector_raw: string,
+    sector: string,
+    last_sale_price: real,
+    last_sale_size: long,
+    bid_price: real,
+    bid_size: long,
+    ask_price: real,
+    ask_size: long,
+    cumulative_volume: long,
+    market_percent: real,
+    bid_ask_spread: real,
+    mid_price: real,
+    spread_bps: real,
+    notional_trade_value: real
+);
+
+// 2. Create the Bronze -> Silver transformation function
+// Fixes raw Unix epoch ms timestamps, normalizes sector names, filters bad data,
+// and computes standard microstructure metrics (spread, mid-price, bps, notional).
+.create-or-alter function with (
+    docstring = "Cleanses, validates, and enriches raw Bronze stock ticks into the Silver layer.",
+    folder = "Medallion/Silver"
+) Transform_BronzeToSilver() {
+    Stocks_Table
+    | extend
+        event_time         = todatetime(current_time),
+        // Convert Unix epoch milliseconds (e.g. 1761818260000) to proper UTC datetime
+        last_sale_time     = iff(
+                                tolong(lastSaleTime) > 1000000000000,
+                                unixtime_milliseconds_todatetime(tolong(lastSaleTime)),
+                                unixtime_seconds_todatetime(tolong(lastSaleTime))
+                             ),
+        ingestion_time_utc = ingestion_time(),
+        symbol             = toupper(trim(" ", tostring(symbol))),
+        sector_raw         = tolower(trim(" ", tostring(sector))),
+        last_sale_price    = todouble(lastSalePrice),
+        last_sale_size     = tolong(lastSaleSize),
+        bid_price          = todouble(bidPrice),
+        bid_size           = tolong(bidSize),
+        ask_price          = todouble(askPrice),
+        ask_size           = tolong(askSize),
+        cumulative_volume  = tolong(volume),
+        market_percent     = todouble(marketPercent)
+    // Data quality filters: reject missing identifiers, non-finite/non-positive prices,
+    // negative sizes/volumes, or crossed/inverted bid-ask quotes
+    | where isnotempty(symbol)
+        and isnotnull(event_time)
+        and isfinite(last_sale_price) and last_sale_price > 0
+        and (isnull(last_sale_size) or last_sale_size >= 0)
+        and (isnull(cumulative_volume) or cumulative_volume >= 0)
+        and (isnull(bid_price) or isnull(ask_price) or ask_price >= bid_price)
+    // Standardize human-readable sector names for BI reporting
+    | extend sector = case(
+        sector_raw == "softwareservices",   "Software Services",
+        sector_raw == "retailing",          "Retailing",
+        sector_raw == "mediaentertainment", "Media & Entertainment",
+        sector_raw
+    )
+    // Derived financial microstructure metrics
+    | extend
+        bid_ask_spread       = iff(isnotnull(ask_price) and isnotnull(bid_price), round(ask_price - bid_price, 4), real(null)),
+        mid_price            = iff(isnotnull(ask_price) and isnotnull(bid_price), round((ask_price + bid_price) / 2.0, 4), real(null)),
+        notional_trade_value = iff(isnotnull(last_sale_size), round(last_sale_price * last_sale_size, 2), real(null))
+    | extend
+        spread_bps           = iff(isnotnull(mid_price) and mid_price > 0, round((bid_ask_spread / mid_price) * 10000.0, 2), real(null))
+    | project
+        event_time,
+        last_sale_time,
+        ingestion_time_utc,
+        symbol,
+        sector_raw,
+        sector,
+        last_sale_price,
+        last_sale_size,
+        bid_price,
+        bid_size,
+        ask_price,
+        ask_size,
+        cumulative_volume,
+        market_percent,
+        bid_ask_spread,
+        mid_price,
+        spread_bps,
+        notional_trade_value
+}
+
+// 3. Attach Update Policy so Bronze records automatically flow into Stocks_Silver
+.alter table Stocks_Silver policy update
+@'[{"IsEnabled": true, "Source": "Stocks_Table", "Query": "Transform_BronzeToSilver()", "IsTransactional": true, "PropagateIngestionProperties": false}]';

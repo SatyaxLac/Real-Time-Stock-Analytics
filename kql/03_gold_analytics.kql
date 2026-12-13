@@ -1,0 +1,153 @@
+// =============================================================================
+// 03_gold_analytics.kql
+// Layer: Gold (Business-Ready Analytical Queries & KPIs)
+// Source Table: Stocks_Silver
+// Note: All queries include a configurable lookback window (_lookback) for
+//       consistent dashboard filtering and Fabric CU cost control.
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Q1. Latest Market Snapshot per Stock
+// Business Question: What is the current price, spread, and activity per ticker?
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize arg_max(
+    event_time,
+    last_sale_price,
+    last_sale_size,
+    bid_price,
+    ask_price,
+    bid_ask_spread,
+    spread_bps,
+    cumulative_volume,
+    market_percent
+  ) by symbol, sector
+| sort by last_sale_price desc;
+
+// -----------------------------------------------------------------------------
+// Q2. Sector-Level Market Overview & Liquidity KPIs
+// Business Question: How do sectors compare on price, VWAP, spread, and volume?
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize
+    tick_count         = count(),
+    distinct_symbols   = dcount(symbol),
+    avg_price          = round(avg(last_sale_price), 2),
+    vwap               = round(sum(notional_trade_value) / todouble(sum(last_sale_size)), 2),
+    total_shares_traded = sum(last_sale_size),
+    total_notional_usd = round(sum(notional_trade_value), 2),
+    avg_spread_bps     = round(avg(spread_bps), 2),
+    avg_market_pct     = round(avg(market_percent), 4)
+    by sector
+| sort by total_shares_traded desc;
+
+// -----------------------------------------------------------------------------
+// Q3. Sector Share of Total Traded Volume (BUG FIX: proper grand-total denominator)
+// Business Question: What percentage of total market activity does each sector represent?
+// Audit Fix: Replaces previous `total_volume / (total_volume)` which always returned 100%.
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+let grand_total_shares = toscalar(
+    Stocks_Silver
+    | where event_time >= ago(_lookback)
+    | summarize sum(last_sale_size)
+);
+Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize sector_shares = sum(last_sale_size) by sector
+| extend pct_share = iff(grand_total_shares > 0, round(100.0 * sector_shares / todouble(grand_total_shares), 2), 0.0)
+| sort by pct_share desc;
+
+// -----------------------------------------------------------------------------
+// Q4. Chronological Price Return & Intraday Volatility Range by Symbol/Sector
+// Business Question: Which stocks gained or lost value chronologically, and how
+//                    volatile were they during the window?
+// Audit Fix: Replaces min/max price delta (which was always positive) with
+//            chronological arg_min(event_time, ...) and arg_max(event_time, ...).
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize
+    (open_time, open_price)   = arg_min(event_time, last_sale_price),
+    (close_time, close_price) = arg_max(event_time, last_sale_price),
+    low_price                 = min(last_sale_price),
+    high_price                = max(last_sale_price)
+    by symbol, sector
+| extend
+    pct_return         = iff(open_price > 0, round(((close_price - open_price) / open_price) * 100.0, 2), real(null)),
+    intraday_range_pct = iff(low_price > 0, round(((high_price - low_price) / low_price) * 100.0, 2), real(null))
+| sort by pct_return desc;
+
+// -----------------------------------------------------------------------------
+// Q5. Live 1-Minute Price & Volume Trend per Symbol (BUG FIX: full time series)
+// Business Question: How are prices and traded shares evolving minute-by-minute?
+// Audit Fix: Removes `top 5 by avg_price desc` which truncated the time series
+//            to only 5 scattered high-price buckets.
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize
+    avg_price     = round(avg(last_sale_price), 2),
+    shares_traded = sum(last_sale_size),
+    avg_bid_price = round(avg(bid_price), 2),
+    avg_ask_price = round(avg(ask_price), 2)
+    by time_bucket = bin(event_time, 1m), symbol
+| sort by time_bucket asc, symbol asc;
+
+// -----------------------------------------------------------------------------
+// Q6. Order Book Demand & Bid Pressure Over Time (BUG FIX: no summed prices)
+// Business Question: How is average bid pricing and total bid depth changing?
+// Audit Fix: Replaces meaningless SUM(bidPrice) with AVG(bidPrice) and SUM(bidSize)
+//            plus notional bid depth (bid_price * bid_size).
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize
+    avg_bid_price     = round(avg(bid_price), 2),
+    total_bid_size    = sum(bid_size),
+    notional_bid_usd  = round(sum(bid_price * bid_size), 2),
+    avg_spread_bps    = round(avg(spread_bps), 2)
+    by time_bucket = bin(event_time, 1m), symbol
+| sort by time_bucket asc;
+
+// -----------------------------------------------------------------------------
+// Q7. Price vs. Volume & VWAP Comparison by Symbol
+// Business Question: Which symbols combine high liquidity with elevated price levels?
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize
+    avg_price           = round(avg(last_sale_price), 2),
+    vwap                = round(sum(notional_trade_value) / todouble(sum(last_sale_size)), 2),
+    total_shares_traded = sum(last_sale_size),
+    total_notional_usd  = round(sum(notional_trade_value), 2),
+    avg_spread_bps      = round(avg(spread_bps), 2)
+    by symbol, sector
+| top 15 by total_shares_traded desc;
+
+// -----------------------------------------------------------------------------
+// Q8. Real-Time Spread & Volatility Anomaly Detection (Z-Score)
+// Business Question: Are any symbols experiencing abnormal bid-ask spread widening?
+// -----------------------------------------------------------------------------
+let _lookback = 1h;
+let baseline = Stocks_Silver
+| where event_time >= ago(_lookback)
+| summarize
+    mean_spread = avg(bid_ask_spread),
+    std_spread  = stdev(bid_ask_spread)
+    by symbol;
+Stocks_Silver
+| where event_time >= ago(5m)
+| join kind=inner baseline on symbol
+| extend spread_zscore = iff(std_spread > 0, round((bid_ask_spread - mean_spread) / std_spread, 2), 0.0)
+| where spread_zscore >= 2.5
+| project event_time, symbol, sector, last_sale_price, bid_price, ask_price, bid_ask_spread, spread_zscore
+| sort by spread_zscore desc;
